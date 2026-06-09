@@ -1,0 +1,235 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Global Stock Market Intelligence Platform - serverless, AI-enriched market
+  dashboard. Single Lambda (REST router) + DynamoDB cache + Cognito + WebSocket
+  + scheduled cache warm-up. All within AWS Free Tier.
+
+Parameters:
+  GeminiKeyParam:
+    Type: String
+    Default: "/ftco/gemini-key"
+    Description: SSM Parameter Store name holding the Gemini API key (SecureString).
+  AlphaVantageKeyParam:
+    Type: String
+    Default: "/ftco/alphavantage-key"
+    Description: SSM Parameter Store name holding the Alpha Vantage key (SecureString).
+
+Globals:
+  Function:
+    Runtime: nodejs20.x
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 29
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref StockTable
+        GEMINI_KEY_PARAM: !Ref GeminiKeyParam
+        ALPHAVANTAGE_KEY_PARAM: !Ref AlphaVantageKeyParam
+
+Resources:
+  # ---------- Data store: cache + watchlist + ws connections ----------
+  StockTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+
+  # ---------- Auth: Cognito user pool for per-user watchlist ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: stock-intel-users
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      ExplicitAuthFlows: [ALLOW_USER_SRP_AUTH, ALLOW_USER_PASSWORD_AUTH, ALLOW_REFRESH_TOKEN_AUTH]
+
+  # ---------- REST API (HTTP API v2) ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowHeaders: ["Content-Type", "Authorization"]
+        AllowMethods: ["GET", "POST", "OPTIONS"]
+      Auth:
+        Authorizers:
+          CognitoAuth:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+        # Public by default; watchlist routes opt into auth in code/events.
+
+  # ---------- Main Lambda: REST router ----------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist/src/handler.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StockTable
+        - SSMParameterReadPolicy:
+            ParameterName: ftco/*
+      Events:
+        GetStock:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /stocks/{ticker}
+        PostAnalyse:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /analyse
+        GetOverview:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /market-overview
+        GetWatchlist:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: GET
+            Path: /watchlist
+            Auth:
+              Authorizer: CognitoAuth
+        PostWatchlist:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Method: POST
+            Path: /watchlist
+            Auth:
+              Authorizer: CognitoAuth
+
+  # ---------- Scheduled cache warm-up ----------
+  WarmupFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist/warmup/handler.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StockTable
+        - SSMParameterReadPolicy:
+            ParameterName: ftco/*
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: "rate(5 minutes)"
+            Enabled: true
+
+  # ---------- WebSocket API (live price push) ----------
+  WebSocketApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: stock-intel-ws
+      ProtocolType: WEBSOCKET
+      RouteSelectionExpression: "$request.body.action"
+
+  WsConnectFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist/src/ws/connect.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StockTable
+  WsPushFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist/src/ws/push.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref StockTable
+        - Statement:
+            - Effect: Allow
+              Action: ["execute-api:ManageConnections"]
+              Resource: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${WebSocketApi}/*"
+
+  WsConnectIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsConnectFunction.Arn}/invocations"
+  WsPushIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref WebSocketApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${WsPushFunction.Arn}/invocations"
+
+  WsConnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "$connect"
+      Target: !Sub "integrations/${WsConnectIntegration}"
+  WsDisconnectRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "$disconnect"
+      Target: !Sub "integrations/${WsConnectIntegration}"
+  WsSubscribeRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref WebSocketApi
+      RouteKey: "subscribe"
+      Target: !Sub "integrations/${WsPushIntegration}"
+
+  WsStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref WebSocketApi
+      StageName: prod
+      AutoDeploy: true
+
+  WsConnectPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WsConnectFunction
+      Principal: apigateway.amazonaws.com
+  WsPushPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref WsPushFunction
+      Principal: apigateway.amazonaws.com
+
+Outputs:
+  ApiUrl:
+    Description: REST API base URL
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  WebSocketUrl:
+    Description: WebSocket URL
+    Value: !Sub "wss://${WebSocketApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+  UserPoolId:
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Value: !Ref UserPoolClient
+  TableName:
+    Value: !Ref StockTable
